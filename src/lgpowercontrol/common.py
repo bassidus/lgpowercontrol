@@ -139,17 +139,66 @@ def preparing_for_sleep() -> bool:
 
 def get_dpms_state() -> str:  # "on"/"off", or "" if no output connected (e.g. mid-hotplug)
     connected = False
+    # The firmware's boot framebuffer (simpledrm) goes away when the boot GPU's own driver takes
+    # over, but stays when that GPU is one the desktop doesn't use, such as one kept for a VM,
+    # reporting connected and On forever. It only counts on a machine with no other GPU: a
+    # desktop with no native driver runs on it.
+    native_gpu = firmware_connected = firmware_lit = False
     for card in Path("/sys/class/drm").glob("card*-*"):
         try:
+            driver = gpu_driver(card)
+            if driver is None:  # the GPU's driver is being unbound: its outputs are on their way out
+                continue
+            firmware = driver == "simple-framebuffer"
+            native_gpu = native_gpu or not firmware
             if (card / "status").read_text().strip() != "connected":
                 continue
             dpms = (card / "dpms").read_text().strip()
+            enabled = read_enabled(card)
         except OSError:
+            continue
+        # A port the compositor doesn't drive, such as one on a GPU kept for a VM, can report
+        # connected and On with nothing behind it; "enabled" is the kernel saying whether it has
+        # a display pipeline. Such a port is no screen at all, so it is skipped. A screen the
+        # compositor turns off reads Off, so it still counts as connected and the state is
+        # "off", not "".
+        if dpms == "On" and not enabled:
+            continue
+        if firmware:
+            firmware_connected = True
+            firmware_lit = firmware_lit or dpms == "On"
             continue
         connected = True
         if dpms == "On":
             return "on"
-    return "off" if connected else ""
+    if connected:
+        return "off"
+    if firmware_connected and not native_gpu:
+        return "on" if firmware_lit else "off"
+    return ""
+
+
+# The driver a connector's GPU is bound to, "" if the card has no device link (as in the tests),
+# or None if the device is there but its driver link is gone, which is a driver being unbound.
+def gpu_driver(card: Path) -> str | None:
+    device = card.parent / card.name.split("-", 1)[0] / "device"
+    try:
+        # strict: a link that vanishes mid-read must not resolve to a path named "driver"
+        return (device / "driver").resolve(strict=True).name
+    except FileNotFoundError:
+        return None if device.exists() or not card.exists() else ""
+
+
+# True unless the kernel says the output has no pipeline. A missing "enabled" file counts as
+# enabled only on an output that is otherwise whole: during removal the kernel takes "enabled"
+# away before the output's directory, and the driver link before the outputs.
+def read_enabled(card: Path) -> bool:
+    try:
+        return (card / "enabled").read_text().strip() != "disabled"
+    except FileNotFoundError:
+        if (card / "status").exists() and gpu_driver(card) is not None:
+            return True
+        raise
 
 
 # Returns the notification id, or 0 on failure.
