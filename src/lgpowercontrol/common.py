@@ -154,7 +154,7 @@ def get_dpms_state() -> str:  # "on"/"off", or "" if no output connected (e.g. m
             if (card / "status").read_text().strip() != "connected":
                 continue
             dpms = (card / "dpms").read_text().strip()
-            enabled = read_enabled(card)
+            enabled = (card / "enabled").read_text().strip() == "enabled"
         except OSError:
             continue
         # A port the compositor doesn't drive, such as one on a GPU kept for a VM, can report
@@ -187,18 +187,6 @@ def gpu_driver(card: Path) -> str | None:
         return (device / "driver").resolve(strict=True).name
     except FileNotFoundError:
         return None if device.exists() or not card.exists() else ""
-
-
-# True unless the kernel says the output has no pipeline. A missing "enabled" file counts as
-# enabled only on an output that is otherwise whole: during removal the kernel takes "enabled"
-# away before the output's directory, and the driver link before the outputs.
-def read_enabled(card: Path) -> bool:
-    try:
-        return (card / "enabled").read_text().strip() != "disabled"
-    except FileNotFoundError:
-        if (card / "status").exists() and gpu_driver(card) is not None:
-            return True
-        raise
 
 
 # Returns the notification id, or 0 on failure.

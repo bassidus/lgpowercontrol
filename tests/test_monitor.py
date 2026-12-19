@@ -13,10 +13,11 @@ class DpmsStateTest(unittest.TestCase):
         self.drm = Path(tmp.name) / "drm"
         self.drm.mkdir()
 
-    # outputs: (name, status, dpms) or (name, status, dpms, enabled) - dpms None leaves the file
-    # out, as a card mid-hotplug does, and so does enabled None or a 3-tuple. drivers maps a card,
-    # such as "card0", to the name of the driver its device is bound to, or to None for a device
-    # whose driver is being unbound.
+    # outputs: (name, status, dpms) or (name, status, dpms, enabled) - None leaves the file out,
+    # as a card mid-hotplug does. A 3-tuple gets the "enabled" that goes with its dpms: a lit
+    # screen has a pipeline, a dark one has none. drivers maps a card, such as "card0", to the
+    # name of the driver its device is bound to, or to None for a device whose driver is being
+    # unbound.
     def state(self, outputs, drivers=None) -> str:
         for card_name, driver in (drivers or {}).items():
             device = self.drm.parent / "devices" / card_name
@@ -33,8 +34,9 @@ class DpmsStateTest(unittest.TestCase):
             card.joinpath("status").write_text(status + "\n")
             if dpms is not None:
                 card.joinpath("dpms").write_text(dpms + "\n")
-            if rest and rest[0] is not None:
-                card.joinpath("enabled").write_text(rest[0] + "\n")
+            enabled = rest[0] if rest else ("enabled" if dpms == "On" else "disabled")
+            if enabled is not None:
+                card.joinpath("enabled").write_text(enabled + "\n")
         with mock.patch.object(common, "Path", lambda _: self.drm):
             return monitor.get_dpms_state()
 
@@ -89,9 +91,10 @@ class DpmsStateTest(unittest.TestCase):
     def test_a_screen_turned_off_still_counts_as_connected(self) -> None:
         self.assertEqual(self.state([("card1-DP-1", "connected", "Off", "disabled")]), "off")
 
-    # No "enabled" file reads as before the check existed: On is on.
-    def test_an_output_without_an_enabled_file_counts_as_lit(self) -> None:
-        self.assertEqual(self.state([("card1-DP-1", "connected", "On")]), "on")
+    # The kernel creates "enabled" together with "dpms", so a missing one is an output on its way
+    # out, exactly like a missing dpms.
+    def test_an_output_without_an_enabled_file_is_skipped(self) -> None:
+        self.assertEqual(self.state([("card1-DP-1", "connected", "On", None)]), "")
 
     # The boot framebuffer stays when the boot GPU is one the desktop doesn't use, reporting a
     # connected, enabled output that is On forever.
