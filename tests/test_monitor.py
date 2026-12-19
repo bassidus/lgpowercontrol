@@ -13,14 +13,28 @@ class DpmsStateTest(unittest.TestCase):
         self.drm = Path(tmp.name) / "drm"
         self.drm.mkdir()
 
-    # outputs: (name, status, dpms) - dpms None leaves the file out, as a card mid-hotplug does.
-    def state(self, outputs) -> str:
-        for name, status, dpms in outputs:
+    # outputs: (name, status, dpms) or (name, status, dpms, enabled) - dpms None leaves the file
+    # out, as a card mid-hotplug does, and so does enabled None or a 3-tuple. drivers maps a card,
+    # such as "card0", to the name of the driver its device is bound to, or to None for a device
+    # whose driver is being unbound.
+    def state(self, outputs, drivers=None) -> str:
+        for card_name, driver in (drivers or {}).items():
+            device = self.drm.parent / "devices" / card_name
+            device.mkdir(parents=True)
+            if driver is not None:
+                bound = self.drm.parent / "drivers" / driver
+                bound.mkdir(parents=True, exist_ok=True)
+                device.joinpath("driver").symlink_to(bound)
+            self.drm.joinpath(card_name).mkdir()
+            self.drm.joinpath(card_name, "device").symlink_to(device)
+        for name, status, dpms, *rest in outputs:
             card = self.drm / name
             card.mkdir()
             card.joinpath("status").write_text(status + "\n")
             if dpms is not None:
                 card.joinpath("dpms").write_text(dpms + "\n")
+            if rest and rest[0] is not None:
+                card.joinpath("enabled").write_text(rest[0] + "\n")
         with mock.patch.object(common, "Path", lambda _: self.drm):
             return monitor.get_dpms_state()
 
@@ -54,6 +68,103 @@ class DpmsStateTest(unittest.TestCase):
 
     def test_an_output_without_a_dpms_file_is_skipped(self) -> None:
         self.assertEqual(self.state([("card1-DP-1", "connected", None)]), "")
+
+    # A GPU the desktop doesn't use, such as one kept for passthrough to a VM while the VM is
+    # off, reports its ports connected and On with no display pipeline, and nothing ever turns
+    # them off. Only an output with a pipeline is lit.
+    def test_an_output_on_without_a_pipeline_is_not_lit(self) -> None:
+        self.assertEqual(
+            self.state([("card1-DP-1", "connected", "Off", "disabled"), ("card2-DP-4", "connected", "On", "disabled")]),
+            "off",
+        )
+
+    def test_a_lit_output_beside_an_undriven_one_means_on(self) -> None:
+        self.assertEqual(
+            self.state([("card2-DP-4", "connected", "On", "disabled"), ("card1-DP-1", "connected", "On", "enabled")]),
+            "on",
+        )
+
+    # The compositor turning a screen off removes its pipeline as well; that is a dark screen,
+    # "off", not "" as if nothing were connected.
+    def test_a_screen_turned_off_still_counts_as_connected(self) -> None:
+        self.assertEqual(self.state([("card1-DP-1", "connected", "Off", "disabled")]), "off")
+
+    # No "enabled" file reads as before the check existed: On is on.
+    def test_an_output_without_an_enabled_file_counts_as_lit(self) -> None:
+        self.assertEqual(self.state([("card1-DP-1", "connected", "On")]), "on")
+
+    # The boot framebuffer stays when the boot GPU is one the desktop doesn't use, reporting a
+    # connected, enabled output that is On forever.
+    def test_the_boot_framebuffer_is_ignored(self) -> None:
+        self.assertEqual(
+            self.state(
+                [("card0-Unknown-1", "connected", "On", "enabled"), ("card1-DP-1", "connected", "Off", "disabled")],
+                drivers={"card0": "simple-framebuffer", "card1": "amdgpu"},
+            ),
+            "off",
+        )
+
+    # With no native driver, the desktop runs on the boot framebuffer, and it is a real screen.
+    def test_the_boot_framebuffer_counts_when_it_is_all_there_is(self) -> None:
+        self.assertEqual(
+            self.state([("card0-Unknown-1", "connected", "On", "enabled")], drivers={"card0": "simple-framebuffer"}),
+            "on",
+        )
+
+    def test_the_boot_framebuffer_alone_can_be_off(self) -> None:
+        self.assertEqual(
+            self.state([("card0-Unknown-1", "connected", "Off", "enabled")], drivers={"card0": "simple-framebuffer"}),
+            "off",
+        )
+
+    # A real GPU with nothing connected at the moment, mid-hotplug say, is still a real GPU: the
+    # boot framebuffer beside it is not the desktop.
+    def test_the_boot_framebuffer_does_not_count_beside_a_gpu_with_nothing_connected(self) -> None:
+        self.assertEqual(
+            self.state(
+                [("card0-Unknown-1", "connected", "On", "enabled"), ("card1-DP-1", "disconnected", "Off", "disabled")],
+                drivers={"card0": "simple-framebuffer", "card1": "amdgpu"},
+            ),
+            "",
+        )
+
+    # A port that's On with no pipeline is no screen: with nothing else connected, the state is
+    # unknown, not "off".
+    def test_only_an_undriven_port_is_unknown(self) -> None:
+        self.assertEqual(self.state([("card2-DP-4", "connected", "On", "disabled")]), "")
+
+    # Starting a VM unbinds the GPU's driver before its outputs go; for that moment they still
+    # read connected and On, and must not wake the TV.
+    def test_a_gpu_whose_driver_is_being_unbound_is_skipped(self) -> None:
+        self.assertEqual(
+            self.state(
+                [("card0-Unknown-1", "connected", "On", "enabled"), ("card1-DP-1", "connected", "Off", "disabled")],
+                drivers={"card0": None, "card1": "amdgpu"},
+            ),
+            "off",
+        )
+
+    # Beside another native GPU's dark screen, so that taking amdgpu for the boot framebuffer
+    # would make the lit screen not count, and the state "off".
+    def test_a_real_gpu_driver_is_not_mistaken_for_the_boot_framebuffer(self) -> None:
+        self.assertEqual(
+            self.state(
+                [("card1-DP-1", "connected", "On", "enabled"), ("card2-DP-1", "connected", "Off", "disabled")],
+                drivers={"card1": "amdgpu"},
+            ),
+            "on",
+        )
+
+    # A driver link that is already dangling, as it would be if it went between two reads.
+    def test_a_dangling_driver_link_is_a_driver_being_unbound(self) -> None:
+        state = self.state(
+            [("card0-Unknown-1", "connected", "On", "enabled"), ("card1-DP-1", "connected", "Off", "disabled")],
+            drivers={"card0": "simple-framebuffer", "card1": "amdgpu"},
+        )
+        self.assertEqual(state, "off")
+        (self.drm.parent / "drivers" / "simple-framebuffer").rmdir()
+        with mock.patch.object(common, "Path", lambda _: self.drm):
+            self.assertEqual(monitor.get_dpms_state(), "off")
 
 
 class MonitorBudgetTest(unittest.TestCase):
